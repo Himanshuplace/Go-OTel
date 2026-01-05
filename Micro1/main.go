@@ -3,22 +3,26 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"math/rand"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 var tracer trace.Tracer
@@ -30,11 +34,17 @@ type Response struct {
 }
 
 func initTracer() (*sdktrace.TracerProvider, error) {
-	// Create OTLP exporter that sends to Jaeger
-	exporter, err := otlptracehttp.New(
-		context.Background(),
-		otlptracehttp.WithEndpoint("localhost:4318"),
-		otlptracehttp.WithInsecure(), // For local development
+	ctx := context.Background()
+	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	if endpoint == "" {
+		endpoint = "localhost:4317"
+	}
+
+	// Create OTLP exporter that sends to Collector via gRPC
+	exporter, err := otlptracegrpc.New(ctx,
+		otlptracegrpc.WithEndpoint(endpoint),
+		otlptracegrpc.WithTransportCredentials(insecure.NewCredentials()),
+		otlptracegrpc.WithDialOption(grpc.WithBlock()),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create exporter: %w", err)
@@ -44,7 +54,7 @@ func initTracer() (*sdktrace.TracerProvider, error) {
 		sdktrace.WithBatcher(exporter),
 		sdktrace.WithResource(resource.NewWithAttributes(
 			semconv.SchemaURL,
-			semconv.ServiceName("microservice-1"), // or microservice-2
+			semconv.ServiceName("microservice-1"),
 			semconv.ServiceVersion("1.0.0"),
 		)),
 	)
@@ -52,8 +62,8 @@ func initTracer() (*sdktrace.TracerProvider, error) {
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 
-	tracer = tp.Tracer("microservice-1") // or microservice-2
-	log.Println("✅ Tracer initialized - sending traces to Jaeger at localhost:4318")
+	tracer = tp.Tracer("microservice-1")
+	log.Printf("✅ Tracer initialized - sending traces to %s via gRPC", endpoint)
 	return tp, nil
 }
 
@@ -87,53 +97,16 @@ func performDBInsert(ctx context.Context) {
 	time.Sleep(duration)
 }
 
-// Step 3: Call Microservice-2 (Pass context)
-func callMicroservice2(ctx context.Context) (string, error) {
-	ctx, span := tracer.Start(ctx, "call_microservice_2")
-	defer span.End()
+// Step 3: Call Microservice-2 (NOTE: logic is removed or changed? wait, M1 is the end of chain now?
+// The original code had M1 calling M2. But the new requirement is likely M3 -> M2 -> M1.
+// If M1 is the END of the chain, it should NOT call M2.
+// However, the original code had M1 calling M2.
+// "create another Microservice 3 ... send backe to Microservice2 ... and then send to microservice 1"
+// Implementation Plan said: "Chain: M3 -> M2 -> M1".
+// So M1 should probably NOT call M2 anymore, otherwise we have a loop or infinite chain if M2 calls M1.
+// I will REMOVE the call to M2 from M1, and just have M1 do its local work and return.)
 
-	span.SetAttributes(attribute.String("step", "3_call_microservice_2"))
-	log.Println("→ Step 3: Calling Microservice-2 (Passing context via headers)...")
-
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://localhost:8081/process", nil)
-	if err != nil {
-		span.RecordError(err)
-		return "", err
-	}
-
-	// IMPORTANT: Inject trace context into HTTP headers
-	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
-	req.Header.Set("Content-Type", "application/json")
-
-	span.SetAttributes(
-		attribute.String("http.method", "POST"),
-		attribute.String("http.url", "http://localhost:8081/process"),
-	)
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		span.RecordError(err)
-		log.Printf("✗ Error calling Microservice-2: %v", err)
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		span.RecordError(err)
-		return "", err
-	}
-
-	span.SetAttributes(
-		attribute.Int("http.status_code", resp.StatusCode),
-	)
-
-	log.Printf("✓ Step 3: Received response from Microservice-2")
-	return string(body), nil
-}
-
-// Step 5: DB Operation
+// Step 5: DB Operation (renamed to avoid confusion with prev numbering)
 func performDBOperation(ctx context.Context) {
 	_, span := tracer.Start(ctx, "db_operation")
 	defer span.End()
@@ -151,10 +124,9 @@ func performDBOperation(ctx context.Context) {
 
 // Gin Handler - orchestrates all steps
 func handleRequest(c *gin.Context) {
-	// Extract trace context from Gin request headers
-	ctx := otel.GetTextMapPropagator().Extract(c.Request.Context(), propagation.HeaderCarrier(c.Request.Header))
-	ctx, span := tracer.Start(ctx, "handle_request")
-	defer span.End()
+	// With otelgin middleware, context already has span
+	ctx := c.Request.Context()
+	span := trace.SpanFromContext(ctx)
 
 	traceID := span.SpanContext().TraceID().String()
 	span.SetAttributes(
@@ -164,7 +136,7 @@ func handleRequest(c *gin.Context) {
 	)
 
 	log.Println("\n" + strings.Repeat("=", 60))
-	log.Printf("🚀 NEW REQUEST RECEIVED - TraceID: %s", traceID)
+	log.Printf("🚀 MICROSERVICE-1 REQUEST RECEIVED - TraceID: %s", traceID)
 	log.Println(strings.Repeat("=", 60))
 
 	// Step 1: Validation
@@ -173,27 +145,17 @@ func handleRequest(c *gin.Context) {
 	// Step 2: DB Insert
 	performDBInsert(ctx)
 
-	// Step 3: Call Microservice-2 (Pass context via headers)
-	ms2Response, err := callMicroservice2(ctx)
-	if err != nil {
-		span.RecordError(err)
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "Failed to call microservice-2",
-		})
-		return
-	}
-
-	// Step 4: Receive Response (implicit - already received)
-	log.Println("✓ Step 4: Response received from Microservice-2")
+	// Step 4: Just log (previously received response, now M1 is a sink/terminal node)
+	log.Println("✓ Step 4: Logic executed locally (Termination of chain)")
 
 	// Step 5: DB Operation
 	performDBOperation(ctx)
 
-	// Step 6: Give response to FE
-	log.Println("✓ Step 6: Sending response to Frontend")
+	// Step 6: Give response
+	log.Println("✓ Step 6: Sending response")
 	response := Response{
 		Status:  "success",
-		Message: fmt.Sprintf("All steps completed. MS2 says: %s", ms2Response),
+		Message: "Microservice 1 processing complete",
 		TraceID: traceID,
 	}
 
@@ -221,19 +183,17 @@ func main() {
 	}()
 
 	// Create Gin router
-	router := gin.Default()
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(otelgin.Middleware("microservice-1"))
 
 	// Define route
-	router.POST("/api/request", handleRequest)
+	r.POST("/api/request", handleRequest)
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
-	log.Println("╔════════════════════════════════════════════════════╗")
-	log.Println("║         MICROSERVICE-1 STARTED (GIN)              ║")
-	log.Println("║         Port: 8080                                 ║")
-	log.Println("║         Endpoint: POST /api/request                ║")
-	log.Println("╚════════════════════════════════════════════════════╝")
-
+	log.Println("microservice-1 starting on :8080")
 	// Start server
-	if err := router.Run(":8080"); err != nil {
+	if err := r.Run(":8080"); err != nil {
 		log.Fatal(err)
 	}
 }

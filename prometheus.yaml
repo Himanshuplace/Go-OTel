@@ -1,0 +1,19 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: 'otel-collector'
+    static_configs:
+      - targets: ['otel-collector:8889']
+        labels:
+          group: 'infrastructure'
+
+  - job_name: 'microservices'
+    static_configs:
+      - targets: ['micro1:8080', 'micro2:8081', 'micro3:8082']
+        labels:
+          group: 'app'
+    metrics_path: /metrics
+
+remote_write:
+  - url: "http://victoriametrics:8428/api/v1/write"

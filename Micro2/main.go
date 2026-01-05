@@ -6,18 +6,22 @@ import (
 	"log"
 	"math/rand"
 	"net/http"
-	"strings"
+	"os"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 var tracer trace.Tracer
@@ -28,11 +32,17 @@ type Response struct {
 }
 
 func initTracer() (*sdktrace.TracerProvider, error) {
-	// Create OTLP exporter that sends to Jaeger
-	exporter, err := otlptracehttp.New(
-		context.Background(),
-		otlptracehttp.WithEndpoint("localhost:4318"),
-		otlptracehttp.WithInsecure(), // For local development
+	ctx := context.Background()
+	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	if endpoint == "" {
+		endpoint = "localhost:4317"
+	}
+
+	// Create OTLP exporter that sends to Collector via gRPC
+	exporter, err := otlptracegrpc.New(ctx,
+		otlptracegrpc.WithEndpoint(endpoint),
+		otlptracegrpc.WithTransportCredentials(insecure.NewCredentials()),
+		otlptracegrpc.WithDialOption(grpc.WithBlock()),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create exporter: %w", err)
@@ -51,7 +61,7 @@ func initTracer() (*sdktrace.TracerProvider, error) {
 	otel.SetTextMapPropagator(propagation.TraceContext{})
 
 	tracer = tp.Tracer("microservice-2")
-	log.Println("✅ Tracer initialized - sending traces to Jaeger at localhost:4318")
+	log.Printf("✅ Tracer initialized - sending traces to %s via gRPC", endpoint)
 	return tp, nil
 }
 
@@ -147,12 +157,47 @@ func logAnalytics(ctx context.Context) bool {
 	return true
 }
 
+// Call Microservice 1
+func callMicroservice1(ctx context.Context) (string, error) {
+	ctx, span := tracer.Start(ctx, "call_microservice_1")
+	defer span.End()
+
+	url := os.Getenv("MICROSERVICE_1_URL")
+	if url == "" {
+		url = "http://localhost:8080/api/request"
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", url, nil)
+	if err != nil {
+		span.RecordError(err)
+		return "", err
+	}
+	
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		span.RecordError(err)
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		span.RecordError(err)
+		return "", err
+	}
+
+	span.SetAttributes(attribute.Int("http.status_code", resp.StatusCode))
+	return string(body), nil
+}
+
 // Gin Handler for Microservice-2
 func handleProcess(c *gin.Context) {
-	// IMPORTANT: Extract trace context from incoming HTTP headers
-	ctx := otel.GetTextMapPropagator().Extract(c.Request.Context(), propagation.HeaderCarrier(c.Request.Header))
-	ctx, span := tracer.Start(ctx, "handle_process_ms2")
-	defer span.End()
+	// Otelgin middleware puts span in context
+	ctx := c.Request.Context()
+	span := trace.SpanFromContext(ctx)
 
 	traceID := span.SpanContext().TraceID().String()
 	spanID := span.SpanContext().SpanID().String()
@@ -167,9 +212,7 @@ func handleProcess(c *gin.Context) {
 
 	log.Println("\n" + strings.Repeat("-", 60))
 	log.Printf("📨 MICROSERVICE-2 RECEIVED CALL")
-	log.Printf("   TraceID: %s (inherited from MS-1)", traceID)
-	log.Printf("   SpanID: %s", spanID)
-	log.Printf("🔍 View in Jaeger: http://localhost:16686/trace/%s", traceID)
+	log.Printf("   TraceID: %s (inherited if available)", traceID)
 	log.Println(strings.Repeat("-", 60))
 
 	// Track which operations executed
@@ -204,6 +247,16 @@ func handleProcess(c *gin.Context) {
 		skippedOps = append(skippedOps, "log_analytics")
 	}
 
+	// CALL MICROSERVICE 1
+	log.Println("  → Calling Microservice 1...")
+	respM1, err := callMicroservice1(ctx)
+	if err != nil {
+		log.Printf("Error calling M1: %v", err)
+		c.JSON(500, gin.H{"error": "Failed to call Microservice 1"})
+		return
+	}
+	log.Println("  ✓ Response received from Microservice 1")
+
 	// Add summary attributes to main span
 	span.SetAttributes(
 		attribute.StringSlice("operations.executed", executedOps),
@@ -212,13 +265,12 @@ func handleProcess(c *gin.Context) {
 		attribute.Int("operations.skipped_count", len(skippedOps)),
 	)
 
-	// Final step: Give response to calling microservice
-	log.Println("  ✓ Final: Sending response back to Microservice-1")
-	log.Printf("  📊 Summary: %d operations executed, %d skipped", len(executedOps), len(skippedOps))
-
+	// Final step: Give response
+	log.Println("  ✓ Final: Sending response")
+	
 	response := Response{
 		Status:  "success",
-		Message: fmt.Sprintf("Processed by MS-2 (%d ops executed, %d skipped)", len(executedOps), len(skippedOps)),
+		Message: fmt.Sprintf("Processed by MS-2 (%d ops) -> M1: %s", len(executedOps), respM1),
 	}
 
 	c.JSON(http.StatusOK, response)
@@ -253,23 +305,19 @@ func main() {
 	}()
 
 	// Create Gin router
-	router := gin.Default()
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(otelgin.Middleware("microservice-2"))
 
 	// Define routes
-	router.POST("/process", handleProcess)
-	router.GET("/health", healthCheck)
+	r.POST("/process", handleProcess)
+	r.GET("/health", healthCheck)
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
-	log.Println("╔════════════════════════════════════════════════════╗")
-	log.Println("║    MICROSERVICE-2 STARTED (WITH JAEGER)           ║")
-	log.Println("║    Port: 8081                                      ║")
-	log.Println("║    Endpoint: POST /process                         ║")
-	log.Println("║    Health: GET /health                             ║")
-	log.Println("║    Jaeger UI: http://localhost:16686               ║")
-	log.Println("║    🎲 Random Operations: ENABLED                   ║")
-	log.Println("╚════════════════════════════════════════════════════╝")
+	log.Println("microservice-2 starting on :8081")
 
 	// Start server
-	if err := router.Run(":8081"); err != nil {
+	if err := r.Run(":8081"); err != nil {
 		log.Fatal(err)
 	}
 }
